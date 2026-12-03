@@ -31,6 +31,8 @@ static void (*ReadingController__setVolume)(ReadingController *_this, Volume *vo
 static QString (*Content__getId)(Volume *_this);
 static QString (*Content__getTitle)(Volume *_this);
 static QString (*Content__getAttribution)(Volume *_this);
+static bool (*Content__isFullBookAccessible)(Volume *_this);
+static bool (*Volume__isInstapaper)(Volume *_this);
 
 typedef QList<QPair<QString, QString>> SupportedLocales;
 static SupportedLocales *(*SupportedLocales__supportedLocales)(SupportedLocales *_this, bool b1);
@@ -196,6 +198,8 @@ static struct nh_dlsym NickelStorygraphDlsym[] = {
   { .name = "_ZNK7Content5getIdEv",                                            .out = nh_symoutptr(Content__getId) },
   { .name = "_ZNK7Content8getTitleEv",                                         .out = nh_symoutptr(Content__getTitle) },
   { .name = "_ZNK7Content14getAttributionEv",                                  .out = nh_symoutptr(Content__getAttribution) },
+  { .name = "_ZNK7Content20isFullBookAccessibleEv",                            .out = nh_symoutptr(Content__isFullBookAccessible), .desc = "Skip previews", .optional = true },
+  { .name = "_ZNK6Volume12isInstapaperEv",                                     .out = nh_symoutptr(Volume__isInstapaper), .desc = "Skip Instapaper articles", .optional = true },
 
   { .name = "_ZN20MainWindowController14sharedInstanceEv",                     .out = nh_symoutptr(MainWindowController__sharedInstance) },
   { .name = "_ZNK20MainWindowController11currentViewEv",                       .out = nh_symoutptr(MainWindowController__currentView) },
@@ -481,9 +485,14 @@ _nh_ReadingController__setVolume(ReadingController *_this, Volume *volume, Bookm
   syncController->contentId = Content__getId(volume);
   syncController->title = Content__getTitle(volume);
   syncController->author = Content__getAttribution(volume);
+  // Instapaper articles and store previews open in the same reader, but aren't
+  // books on StoryGraph: nothing is tracked, prompted or synced for them.
+  syncController->notRealBook = (Content__isFullBookAccessible && !Content__isFullBookAccessible(volume)) ||
+                                (Volume__isInstapaper && Volume__isInstapaper(volume));
   syncController->bookOpened();
 
-  nh_log("ReadingController::setVolume contentId=%s", qPrintable(syncController->contentId));
+  nh_log("ReadingController::setVolume contentId=%s notRealBook=%d", qPrintable(syncController->contentId),
+         syncController->notRealBook);
 
   MainWindowController *mwc = MainWindowController__sharedInstance();
   QWidget *cv = MainWindowController__currentView(mwc);

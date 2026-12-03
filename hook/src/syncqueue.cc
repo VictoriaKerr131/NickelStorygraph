@@ -12,17 +12,42 @@
 
 SyncQueue::SyncQueue(QObject *parent) : QObject(parent) {};
 
-void SyncQueue::updateReadProgress(QString contentId) {
+void SyncQueue::updateReadProgress(QString contentId, int page) {
   MainWindowController *mwc = MainWindowController__sharedInstance();
   QWidget *cv = MainWindowController__currentView(mwc);
   if (!cv) return;
 
-  int progress = ReadingView__getCalculatedReadProgress(cv);
-  if (progress == 99) {
-    progress = 100;
+  int raw = ReadingView__getCalculatedReadProgress(cv);
+  int progress = raw == 99 ? 100 : raw;
+  nh_log("Reading progress for %s: %d%% (raw %d%%, page %d)", qPrintable(contentId), progress, raw, page);
+
+  if (progress == 0) {
+    return;
   }
 
-  if (progress == 0 || progress == queue[contentId]) {
+  // Guard against a false 100%: a jump from well below needs a second reading on
+  // another page. Reading towards the end (90%+) is accepted straight away.
+  int baseline = qMax(lastReading.value(contentId, 0), Settings::getInstance()->getLastProgress(contentId));
+  if (progress == 100 && baseline < 90) {
+    // Both readings need a real page: the reading when the view appears (-1) is
+    // followed straight away by the opening pageChanged, which mustn't confirm it.
+    int firstPage = unconfirmedFullPage.value(contentId, -1);
+    bool confirmed = firstPage >= 0 && page >= 0 && page != firstPage;
+    if (!confirmed) {
+      if (!unconfirmedFullPage.contains(contentId) || page >= 0) {
+        unconfirmedFullPage[contentId] = page;
+      }
+      nh_log("Ignoring unconfirmed 100%% for %s (baseline %d%%, page %d): waiting for a reading on another page",
+             qPrintable(contentId), baseline, page);
+      return;
+    }
+    nh_log("100%% for %s confirmed on page %d (first seen on page %d)", qPrintable(contentId), page,
+           unconfirmedFullPage.value(contentId));
+  }
+  unconfirmedFullPage.remove(contentId);
+  lastReading[contentId] = progress;
+
+  if (progress == queue[contentId]) {
     return;
   }
 
@@ -101,14 +126,17 @@ void SyncQueue::run(QString contentId, bool manual, bool reread) {
   options.icon = true;
   options.contentId = contentId;
 
-  bool hasLinkedId = !Settings::getInstance()->getLinkedId(contentId).isEmpty();
   CLI *cli = CLI::update(progress, options, reread);
-  QObject::connect(cli, &CLI::response, this, [this, contentId, hasLinkedId, manual](QJsonObject doc) {
-    if (!hasLinkedId) {
-      QString bookId = doc.value("resolved_book_id").toString();
-      if (!bookId.isEmpty()) {
-        Settings::getInstance()->setLinkedId(contentId, bookId);
-      }
+  QObject::connect(cli, &CLI::response, this, [this, contentId, manual](QJsonObject doc) {
+    // The edition the sync went to: the one found for a new book, or the one now
+    // on the StoryGraph shelf if the user switched editions online. Saving it as
+    // the link lets the next sync find it on the shelf page straight away.
+    QString bookId = doc.value("resolved_book_id").toString();
+    QString linkedId = Settings::getInstance()->getLinkedId(contentId);
+    if (!bookId.isEmpty() && bookId != linkedId) {
+      nh_log("Linking %s to %s (was %s)", qPrintable(contentId), qPrintable(bookId),
+             linkedId.isEmpty() ? "unlinked" : qPrintable(linkedId));
+      Settings::getInstance()->setLinkedId(contentId, bookId);
     }
     int statusId = doc.value("status_id").toInt(0);
     if (statusId > 0) {
@@ -220,27 +248,41 @@ void SyncQueue::showShelfConfirmation() {
 void SyncQueue::showCompletionPrompt(QString contentId) {
   ConfirmationDialog *prompt = ConfirmationDialogFactory__getConfirmationDialog(nullptr);
   ConfirmationDialog__setTitle(prompt, "Book Complete!");
-  ConfirmationDialog__setText(prompt, "Let StoryGraph know you finished: Write a review, or update your reading status?");
-  ConfirmationDialog__setAcceptButtonText(prompt, "Write a review");
-  ConfirmationDialog__setRejectButtonText(prompt, "Mark as finished");
-  ConfirmationDialog__showCloseButton(prompt, true);
+  ConfirmationDialog__setText(prompt, "Mark this book as read on StoryGraph?");
+  ConfirmationDialog__setAcceptButtonText(prompt, "Mark as finished");
+  ConfirmationDialog__setRejectButtonText(prompt, "Not now");
+  ConfirmationDialog__showCloseButton(prompt, false);
 
-  QObject::connect(prompt, &QDialog::accepted, prompt, [prompt]() {
-    ReviewDialog::show();
+  // Only the accept button changes anything: dismissing a dialog also emits
+  // rejected(), so the reject side must stay harmless.
+  QObject::connect(prompt, &QDialog::accepted, this, [this, prompt, contentId]() {
     prompt->deleteLater();
-  });
-  QObject::connect(prompt, &QDialog::rejected, this, [this, prompt, contentId]() {
     CLI::Options options;
     options.contentId = contentId;
     CLI *cli = CLI::setUserBook(3, options);
-    // Saved so reopening the book later offers a reread.
     QObject::connect(cli, &CLI::response, this, [contentId](QJsonObject doc) {
       int status = doc.value("status_id").toInt(0);
+      // Saved so reopening the book later offers a reread.
       if (status > 0)
         Settings::getInstance()->setStatus(contentId, status);
+      if (status != 3)
+        return;
+
+      ConfirmationDialog *review = ConfirmationDialogFactory__getConfirmationDialog(nullptr);
+      ConfirmationDialog__setTitle(review, "Marked as read");
+      ConfirmationDialog__setText(review, "Would you like to write a review?");
+      ConfirmationDialog__setAcceptButtonText(review, "Yes");
+      ConfirmationDialog__setRejectButtonText(review, "No");
+      ConfirmationDialog__showCloseButton(review, false);
+      QObject::connect(review, &QDialog::accepted, review, [review]() {
+        ReviewDialog::show();
+        review->deleteLater();
+      });
+      QObject::connect(review, &QDialog::rejected, review, &QDialog::deleteLater);
+      review->open();
     });
-    prompt->deleteLater();
   });
+  QObject::connect(prompt, &QDialog::rejected, prompt, &QDialog::deleteLater);
   prompt->open();
 }
 

@@ -90,6 +90,18 @@ fn normalize_isbn(isbn: &str) -> Option<Vec<String>> {
   }
 }
 
+/// Sorts ISBN-13s first, then ISBN-10s, then Amazon ASINs, and removes duplicates.
+/// Lookups try them in this order, and StoryGraph finds ISBN-13s far more often.
+fn order_isbns(isbns: &mut Vec<String>) {
+  let rank = |s: &String| match (s.len(), s.starts_with('B')) {
+    (13, _) => 0,
+    (_, false) => 1,
+    (_, true) => 2,
+  };
+  isbns.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+  isbns.dedup();
+}
+
 fn get_opf_path(manifest: &str) -> Result<String> {
   let mut reader = Reader::from_str(manifest);
   let mut xml_version = XmlVersion::Implicit1_0;
@@ -313,8 +325,7 @@ fn read_epub_isbn(content_id: &str) -> Result<Vec<String>> {
     }
   }
 
-  isbn.sort();
-  isbn.dedup();
+  order_isbns(&mut isbn);
 
   log!("ISBN from EPUB `{}`", isbn.join(", "));
 
@@ -343,7 +354,8 @@ fn read_sqlite_isbn(content_id: &str) -> Result<Vec<String>> {
     .and_then(|isbn| normalize_isbn(&isbn));
 
   match isbn {
-    Some(isbn) => {
+    Some(mut isbn) => {
+      order_isbns(&mut isbn);
       log!("ISBN from database `{}`", isbn.join(", "));
       Ok(isbn)
     }

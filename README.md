@@ -24,22 +24,23 @@ A Kobo eReader plugin that integrates with [StoryGraph](https://app.thestorygrap
 ### Syncing & book linking
 
 - **Progress sync** — Automatically updates your StoryGraph reading progress as you read, configurable by threshold or on book close
-- **Auto-link** — Identifies the correct StoryGraph digital edition via ISBN or title/author search when you open a book for the first time
-- **Edition management** — Manually link to any edition, switch editions, or sync your edition from changes made on the StoryGraph website
+- **Auto-link** — Identifies the correct StoryGraph edition via ISBN or title/author search the first time a book syncs, using the edition already on your shelf if you have one
+- **Edition management** — Manually link to any edition, audiobooks included. If you switch editions on the StoryGraph website (e.g. to an audiobook you're listening to), the next sync follows it automatically
 - **Book status** — Set Want to Read, Currently Reading, Paused, Read, or Did Not Finish from the device; opening, syncing or turning on auto-sync for a book you've finished asks whether to start a reread
+- **Books only** — Instapaper articles and Kobo store previews are excluded from StoryGraph functionality and never attempt to sync
 
 ### Journal & reviews
 
 - **Reading journal** — View your StoryGraph journal and add new entries with notes
 - **Annotations** — Sync Kobo highlights and notes to your StoryGraph journal, each highlight as its own journal entry
-- **Ratings & reviews** — Rate books (quarter-star), write reviews, tag moods, and answer book property questions; prompted automatically when you finish a book on your Kobo. Enable **Simple review** in Settings to show only the rating and thoughts fields
+- **Ratings & reviews** — Rate books (quarter-star), write reviews, tag moods, and answer book property questions. When you reach the end of a book on your Kobo, a prompt offers to mark it as read and then to write a review (turn it off with **Prompt to review or mark finished on completion** in Settings). Enable **Simple review** in Settings to show only the rating and thoughts fields
 
 ### Home screen menu
 
 Accessible from the Kobo home screen without opening a book (works alongside [NickelMenu](https://pgaskin.net/NickelMenu/) if it's also installed):
 
 - **Currently Reading** — Current and paused books with progress, in a tabbed view
-- **Community Feed** — Scrollable view of your friends' reading progress
+- **Community Feed** — Scrollable view of your friends' reading activity, ratings and reviews
 - **Reading Goals** — Progress towards your Page / Minutes / Books goals set on StoryGraph, plus your reading streak (current streak, longest streak, and streak requirement) if you have one set up
 
 
@@ -171,6 +172,7 @@ Save the file, safely eject the Kobo, and open a book. Tap the StoryGraph icon a
 | `threshold` | `20` | Sync while reading if progress changes by more than this many percentage points |
 | `sync_bookmarks` | `always` | When to sync highlights/notes: `always`, `manual` (only on manual sync), `finished` (only on book completion), or `never` |
 | `sync_daily` | off | Hour of day to sync even if asleep (1–24, e.g. `2` for 2am) |
+| `completion_prompt` | `true` | When you reach the end of a book, ask whether to mark it as read (then offer a review). **Not now** or closing the prompt changes nothing |
 | `home_menu` | `true` | Show the StoryGraph home screen menu (see below) |
 | `home_menu_reading` / `home_menu_feed` / `home_menu_goals` | `true` | Show/hide individual items in the home screen menu |
 
@@ -182,7 +184,7 @@ Open any book and tap the StoryGraph icon in the reading toolbar at the top of t
 - **Enable / Disable auto-sync** — Toggle automatic syncing for this book
 - **Book management**
   - **Manually link book** / **Unlink book** — Search StoryGraph to link this book to a specific edition, or clear the link
-  - **Sync edition from web** — Re-checks your StoryGraph currently-reading shelf and updates the linked edition if you changed it on the website
+  - **Sync edition from web** — Re-checks your StoryGraph currently-reading shelf and updates the linked edition straight away if you changed it on the website (the next sync also does this automatically)
 - **Update book status** — Set your reading status (Want to Read, Currently Reading, Paused, Read, Did Not Finish), and mark the book private or public with **Private: Yes / No**
 - **Open reading journal** — Browse journal entries and add new ones
 - **Write a review** — Rate and review the book
@@ -200,12 +202,15 @@ Your current reading streak (current streak, longest streak, and your streak req
 
 The first time a book is synced, NickelStorygraph looks up the correct StoryGraph edition automatically:
 
-1. Extracts ISBNs from the EPUB metadata and searches StoryGraph
-2. Falls back to a title + author search if no ISBN match is found
-3. Prefers digital editions to avoid linking to the paperback or hardcover record
-4. Saves the resolved edition ID so all subsequent syncs are instant
+1. Uses the edition already on your StoryGraph shelves if the book is there, with any status
+2. Otherwise extracts ISBNs from the EPUB metadata and searches StoryGraph, ISBN-13 first
+3. Falls back to a title + author search if no ISBN match is found
+4. Prefers a digital edition in the book's language, rather than a paperback, hardcover or translation
+5. Saves the resolved edition so later syncs go straight to it
 
-If a book can't be found automatically, a prompt appears to link it manually. Use **Book management → Sync edition from web** if you later change editions on StoryGraph's website.
+Every sync, status change, review and journal entry goes to whichever edition of the book is on your shelf. If you change editions on StoryGraph's website, the next sync follows and relinks the book automatically; **Book management → Sync edition from web** does it straight away.
+
+If a book can't be found automatically, a prompt appears to link it manually.
 
 ## Troubleshooting
 
@@ -223,8 +228,14 @@ StoryGraph may temporarily be limiting access. This has happened before and was 
 - **Update to version 1.0.1 or later of this plugin.** It falls back to other StoryGraph pages while book pages are blocked, so syncing keeps working for books on your *Currently Reading* shelf. Features that can't work during a block, such as viewing or switching editions, show a message saying so.
 - **Try again later**, or make the change on the StoryGraph website.
 
+**A book I just opened shows "Book Complete!" or syncs at 100%.**
+Update to version 1.0.2 or later, which fixes this. It only happens with plain EPUB files, so converting your books to KEPUB (for example with Calibre's KoboTouch driver) also prevents it.
+
 **A book can't be found or links to the wrong edition.**
 Use **Book management → Manually link book** to search for the correct edition and link it. Once linked, all future syncs use that edition directly.
+
+**Some features work but others don't (e.g. syncing works but Currently Reading is empty).**
+Check that you're on the [latest release](../../releases) of the plugin. Your installed version is shown at the top of **Settings**. Because the plugin reads StoryGraph's website directly, a change on StoryGraph's side can break one feature while the rest keep working, and a newer release may already fix it.
 
 **Something else is broken.**
 Go to **Settings → Save system logs**, then reconnect the Kobo via USB and retrieve the log file from `.adds/NickelStorygraph/` to share when reporting the issue.

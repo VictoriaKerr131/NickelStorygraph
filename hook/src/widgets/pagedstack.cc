@@ -177,7 +177,10 @@ int PagedStack::footerButtonWidth() const { return layout()->columnMinimumWidth(
 PagedStackFilter::PagedStackFilter(PagedStack *pages) : QObject(pages), pages(pages) {}
 
 bool PagedStackFilter::eventFilter(QObject *obj, QEvent *event) {
-  if (event->type() == QEvent::KeyPress) {
+  // Every PagedStack filters the whole app, newest first. Only the one on screen
+  // may take the page buttons: a hidden one (e.g. the other tab of the Currently
+  // Reading screen) would otherwise swallow them and page itself out of sight.
+  if (event->type() == QEvent::KeyPress && pages->isVisible()) {
     switch (static_cast<QKeyEvent *>(event)->key()) {
     case Qt::Key_Down:
       pages->next();

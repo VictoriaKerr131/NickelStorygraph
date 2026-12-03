@@ -13,7 +13,12 @@ class SyncQueue : public QObject {
 public:
   SyncQueue(QObject *parent = nullptr);
 
-  void updateReadProgress(QString contentId);
+  // Reads the open book's progress into the queue. `page` is the argument of the
+  // reading view's pageChanged signal, or -1 when called for another reason.
+  // A jump to 100% from well below is held back until a reading on a different
+  // page confirms it: Kobo's Adobe renderer (plain EPUBs) can report 100% on the
+  // first reading after a long book opens, before it has counted its pages.
+  void updateReadProgress(QString contentId, int page = -1);
   int getReadProgress(QString contentId);
   bool checkThreshold(QString contentId, int threshold);
 
@@ -47,6 +52,11 @@ private:
   int lastProgress = 0;
   QHash<QString, int> queue;
   QHash<QString, int> retryCount;
+
+  // The last reading accepted per book, for the jump-to-100% guard.
+  QHash<QString, int> lastReading;
+  // Books with a 100% reading awaiting confirmation, and the page it was on.
+  QHash<QString, int> unconfirmedFullPage;
 
   bool pendingShelfConfirmation = false;
   int pendingShelfProgress = 0;

@@ -17,7 +17,7 @@ use reqwest::cookie::Jar;
 use reqwest::{Certificate, StatusCode, Url};
 use retry::delay::{Exponential, jitter};
 use retry::retry;
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -50,6 +50,14 @@ pub struct Book {
   #[serde(rename = "image")]
   pub cover_url: Option<String>,
   pub pages: u32,
+  /// The result's edition format ("hardcover", "digital", ...), empty if the
+  /// search page didn't show one. Lets `prefer_digital_edition` skip the book page.
+  #[serde(skip)]
+  pub format: String,
+  /// The user's status for this edition when it's on one of their shelves (search
+  /// shows the user's own edition of each work), so lookups can use it as is.
+  #[serde(skip)]
+  pub status: Option<u8>,
 }
 
 #[derive(Serialize, Debug)]
@@ -214,6 +222,28 @@ fn check_session(response: &Response) -> Result<()> {
 // ── Low-level HTTP ────────────────────────────────────────────────────────────
 
 fn get(path: &str) -> Result<String> {
+  get_with_headers(path, &[])
+}
+
+/// `get` as the site's own scripts send it, for endpoints that only redraw part of
+/// a page (e.g. `/filter-editions`, which refreshes the editions list). Their reply
+/// is JavaScript inserting HTML, and Rails answers 422 Unprocessable Entity unless
+/// the request carries the session's CSRF token, as the browser's does. `referer`
+/// is the page the script would run on. The token comes from the shelf page, which
+/// the commands that get here fetch anyway (and which is cached for the run).
+fn get_xhr(path: &str, referer: &str) -> Result<String> {
+  let csrf = csrf_token(&shelf_page()?).context("Could not find CSRF token on shelf page")?;
+  let referer = format!("{BASE_URL}{referer}");
+  get_with_headers(path, &[
+    ("Accept", "text/javascript, application/javascript, application/ecmascript, application/x-ecmascript, */*; q=0.01"),
+    ("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8"),
+    ("Referer", referer.as_str()),
+    ("X-CSRF-Token", csrf.as_str()),
+    ("X-Requested-With", "XMLHttpRequest"),
+  ])
+}
+
+fn get_with_headers(path: &str, headers: &[(&str, &str)]) -> Result<String> {
   let url = format!("{BASE_URL}{path}");
   if path.starts_with("/books/") && BOOK_PAGES_BLOCKED.load(Ordering::Relaxed) {
     debug_log!("GET {url}: skipped, book pages already blocked this run");
@@ -222,7 +252,11 @@ fn get(path: &str) -> Result<String> {
   debug_log!("GET {url}");
 
   let res = retry(Exponential::from_millis(500).map(jitter).take(3), || {
-    client()?.get(&url).send().context(format!("GET {url} failed"))
+    let mut req = client()?.get(&url);
+    for (name, value) in headers {
+      req = req.header(*name, *value);
+    }
+    req.send().context(format!("GET {url} failed"))
   })
   .map_err(|e| e.error)?;
 
@@ -979,52 +1013,48 @@ pub fn get_feed() -> Result<Vec<FeedItem>> {
   let html = get("/community")?;
   let doc = Html::parse_document(&html);
 
-  let item_sel    = Selector::parse("[data-news-feed-item-id]").expect("valid");
-  let h3_sel      = Selector::parse("h3").expect("valid");
+  // Selectors use ids, links and labels rather than styling classes, which StoryGraph
+  // changes. An item is the element with both the id and the data attribute: its
+  // nested like section repeats only the data attribute, and its menus only the id.
+  let item_sel    = Selector::parse(r#"[id^="news_feed_item_"][data-news-feed-item-id]"#).expect("valid");
   let profile_sel = Selector::parse(r#"a[href^="/profile/"]"#).expect("valid");
-  let cover_sel   = Selector::parse(".book-cover img").expect("valid");
-  let title_sel   = Selector::parse("h4 a").expect("valid");
-  let author_sel  = Selector::parse(r#"p a[href^="/authors/"]"#).expect("valid");
-  let time_sel    = Selector::parse(r#"span[class*="absolute"]"#).expect("valid");
-  let teal_sel    = Selector::parse(r#"span[class*="text-teal-800"]"#).expect("valid");
-  let pink_sel    = Selector::parse(r#"span[class*="text-pink-700"]"#).expect("valid");
-  let rating_sel  = Selector::parse(r#"a[aria-label*="Rating:"]"#).expect("valid");
-  let review_sel  = Selector::parse(r#"a[class*="clamp-3"]"#).expect("valid");
+  let book_sel    = Selector::parse(r#"a[href^="/books/"]"#).expect("valid");
+  let cover_sel   = Selector::parse(r#"a[href^="/books/"] img"#).expect("valid");
+  let author_sel  = Selector::parse(r#"a[href^="/authors/"]"#).expect("valid");
+  let span_sel    = Selector::parse("span").expect("valid");
+  let rating_sel  = Selector::parse(r#"a[aria-label^="Rating:"]"#).expect("valid");
+  // The review text, as marked for the site's own "See More" script.
+  let review_sel  = Selector::parse(r#"[data-review-expand-target="text"]"#).expect("valid");
+
+  let text_of = |el: ElementRef| el.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
 
   let mut items = Vec::new();
 
   for item in doc.select(&item_sel) {
-    // Time: the absolute-positioned span in the top-right corner
-    let time_ago = item.select(&time_sel).next()
-      .map(|el| el.text().collect::<String>().trim().to_owned())
+    // Time ("1d"): the item's own first span, pinned to its corner.
+    let time_ago = item
+      .children()
+      .filter_map(ElementRef::wrap)
+      .find(|el| el.value().name() == "span")
+      .map(text_of)
       .unwrap_or_default();
 
-    // Username + action from the first h3 (mobile header)
-    let (username, action) = if let Some(h3) = item.select(&h3_sel).next() {
-      let username = h3.select(&profile_sel).next()
-        .map(|el| el.text().collect::<String>().trim().to_owned())
-        .unwrap_or_default();
-
-      // Collect all text nodes; strip username prefix to get the action verb
-      let full: String = h3.text().map(|t| t.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
-      let action = if username.is_empty() {
-        full.trim().to_owned()
-      } else {
-        full.trim()
-          .replacen(&username, "", 1)
-          .trim()
-          .trim_end_matches(':')
-          .trim()
-          .to_owned()
-      };
-      (username, action)
-    } else {
-      (String::new(), String::new())
-    };
-
+    // Username: the first profile link (the header; likers and comments come later).
+    // Action: the rest of the header around it ("started reading:", "reviewed:").
+    let Some(profile) = item.select(&profile_sel).next() else { continue };
+    let username = text_of(profile);
     if username.is_empty() { continue; }
+    let action = profile
+      .parent()
+      .and_then(ElementRef::wrap)
+      .map(text_of)
+      .unwrap_or_default()
+      .replacen(&username, "", 1)
+      .trim()
+      .trim_end_matches(':')
+      .trim()
+      .to_owned();
 
-    // Book cover
     let cover_url = item.select(&cover_sel).next()
       .and_then(|el| el.value().attr("src").or_else(|| el.value().attr("data-src")))
       .map(|src| {
@@ -1032,30 +1062,23 @@ pub fn get_feed() -> Result<Vec<FeedItem>> {
         else { format!("{BASE_URL}{src}") }
       });
 
-    let book_title = item.select(&title_sel).next()
-      .map(|el| el.text().collect::<String>().trim().to_owned())
-      .unwrap_or_default();
+    // The first book link with text (the cover's link only holds an image).
+    let book_title = item.select(&book_sel).map(text_of).find(|t| !t.is_empty()).unwrap_or_default();
+    let book_author = item.select(&author_sel).next().map(text_of).unwrap_or_default();
 
-    let book_author = item.select(&author_sel).next()
-      .map(|el| el.text().collect::<String>().trim().to_owned())
-      .unwrap_or_default();
-
-    // Genres (teal) and moods (pink) — deduplicated (each tag appears twice in mobile+desktop)
-    let mut seen_g = std::collections::HashSet::new();
-    let genres: Vec<String> = item.select(&teal_sel)
-      .filter_map(|el| {
-        let t = el.text().collect::<String>().trim().to_owned();
-        if t.is_empty() || !seen_g.insert(t.clone()) { None } else { Some(t) }
-      })
-      .collect();
-
-    let mut seen_m = std::collections::HashSet::new();
-    let moods: Vec<String> = item.select(&pink_sel)
-      .filter_map(|el| {
-        let t = el.text().collect::<String>().trim().to_owned();
-        if t.is_empty() || !seen_m.insert(t.clone()) { None } else { Some(t) }
-      })
-      .collect();
+    // Tags: plain lowercase words in their own span ("fantasy", "medium-paced"),
+    // each shown twice (mobile and desktop). Only their colour marks moods, so
+    // they're told apart by StoryGraph's fixed mood and pace names.
+    let mut seen = std::collections::HashSet::new();
+    let (mut genres, mut moods) = (Vec::new(), Vec::new());
+    for span in item.select(&span_sel) {
+      if span.children().any(|c| c.value().is_element()) { continue; }
+      let tag = text_of(span);
+      let is_tag = !tag.is_empty() && tag.len() <= 40
+        && tag.chars().all(|c| c.is_ascii_lowercase() || c == ' ' || c == '-' || c == '\'' || c == '&');
+      if !is_tag || !seen.insert(tag.clone()) { continue; }
+      if is_mood(&tag) { moods.push(tag) } else { genres.push(tag) }
+    }
 
     // Rating: from aria-label="Rating: 2.0 out of 5"
     let rating = item.select(&rating_sel).next()
@@ -1066,11 +1089,10 @@ pub fn get_feed() -> Result<Vec<FeedItem>> {
           .and_then(|s| s.trim().parse::<f32>().ok())
       });
 
-    // Review snippet from line-clamped link
-    // (emoji removed, as the Kobo can't render them)
-    let review_snippet = item.select(&review_sel).next()
-      .map(|el| strip_emoji(&el.text().collect::<String>()))
-      .filter(|s| !s.is_empty());
+    // Review snippet (emoji removed, as the Kobo can't show them).
+    let review_snippet = item.select(&review_sel)
+      .map(|el| strip_emoji(&text_of(el)))
+      .find(|s| !s.is_empty());
     let action = strip_emoji(&action);
 
     items.push(FeedItem { username, action, time_ago, book_title, book_author, cover_url, genres, moods, rating, review_snippet });
@@ -1078,6 +1100,15 @@ pub fn get_feed() -> Result<Vec<FeedItem>> {
 
   debug_log!("get_feed(): {} items", items.len());
   Ok(items)
+}
+
+/// Whether a book tag is one of StoryGraph's moods or paces (the rest are genres).
+fn is_mood(tag: &str) -> bool {
+  const MOODS: &[&str] = &[
+    "adventurous", "challenging", "dark", "emotional", "funny", "hopeful", "informative",
+    "inspiring", "lighthearted", "mysterious", "reflective", "relaxing", "sad", "tense",
+  ];
+  MOODS.contains(&tag) || tag.ends_with("-paced")
 }
 
 /// Reads the percentage from the rendered progress bar's inline `width: N%`.
@@ -1130,7 +1161,9 @@ fn pane_is_private(pane: scraper::ElementRef) -> bool {
 fn scrape_shelf_section(doc: &Html, container_selector: &str, status: &str) -> Vec<ReadingBook> {
   let container_sel = Selector::parse(container_selector).expect("valid");
   let pane_sel      = Selector::parse(".book-pane").expect("valid");
-  let title_sel     = Selector::parse("h3.font-bold a").expect("valid");
+  // The title is the first book link with text (the cover's link only holds an
+  // image), found by link rather than by heading or styling, which StoryGraph changes.
+  let title_sel     = Selector::parse(r#"a[href^="/books/"]"#).expect("valid");
   let author_sel    = Selector::parse(r#"a[href^="/authors/"]"#).expect("valid");
   let progress_sel  = Selector::parse("input.read-status-last-reached-percent").expect("valid");
   let edition_sel   = Selector::parse(".toggle-edition-info-link").expect("valid");
@@ -1147,11 +1180,12 @@ fn scrape_shelf_section(doc: &Html, container_selector: &str, status: &str) -> V
 
       let title = pane
         .select(&title_sel)
-        .next()
         .map(|el| el.text().collect::<String>().trim().to_owned())
+        .find(|t| !t.is_empty())
         .unwrap_or_default();
 
       if title.is_empty() {
+        debug_log!("scrape_shelf_section({container_selector}): no title found for {book_id}, skipping");
         continue;
       }
 
@@ -1276,8 +1310,9 @@ fn profile_slug(html: &str) -> Option<String> {
 }
 
 /// Searches StoryGraph by title/author/ISBN and returns matching books.
-/// Audio editions are filtered out. Cover URLs are not populated (StoryGraph
-/// serves covers from a CDN that requires a separate request).
+/// Audio editions are kept: search shows the user's own edition of each work,
+/// which may be an audiobook they switch to. Cover URLs are not populated
+/// (StoryGraph serves covers from a CDN that requires a separate request).
 pub fn search(query: &str) -> Result<Vec<Book>> {
   assert_credentials();
   let html = get(&format!("/browse?search_term={}", urlencoding::encode(query)))?;
@@ -1307,11 +1342,8 @@ pub fn search(query: &str) -> Result<Vec<Book>> {
           continue;
         }
 
-        // Skip audio editions based on format info in nearby text
-        let pane_text = container_html.to_lowercase();
-        if pane_text.contains("format: audio") {
-          continue;
-        }
+        let (pages, format) = search_result_edition(&doc, &book_id);
+        let status = search_result_status(&doc, &book_id);
 
         let title = title_el.text().collect::<String>().trim().to_owned();
         let author = container_doc
@@ -1320,14 +1352,6 @@ pub fn search(query: &str) -> Result<Vec<Book>> {
           .map(|el| el.text().collect::<String>().trim().to_owned())
           .unwrap_or_else(|| "Unknown Author".to_owned());
 
-        // Page count from "X pages" text nearby
-        let pages = pane_text
-          .split_whitespace()
-          .zip(pane_text.split_whitespace().skip(1))
-          .find(|(_, next)| *next == "pages")
-          .and_then(|(n, _)| n.parse::<u32>().ok())
-          .unwrap_or(0);
-
         seen.insert(book_id.clone());
         results.push(Book {
           book_id,
@@ -1335,16 +1359,71 @@ pub fn search(query: &str) -> Result<Vec<Book>> {
           author,
           cover_url: None,
           pages,
+          format,
+          status,
         });
       }
     }
   }
 
   debug_log!("search({query:?}) → {} results", results.len());
+  if let Some(first) = results.first() {
+    debug_log!(
+      "search({query:?}): first result {} format {:?} status {:?}",
+      first.book_id, first.format, first.status
+    );
+  }
   Ok(results)
 }
 
-/// Search by ISBN — returns the first non-audio match, or None.
+/// The user's status for a search result, read like `search_pane` does: from
+/// the result's status label, which only names a status for a shelved edition.
+fn search_result_status(doc: &Html, book_id: &str) -> Option<u8> {
+  // Only top-level panes carry data-author-ids; nested copies repeat data-book-id.
+  let pane_sel = Selector::parse(&format!(r#"div.book-pane[data-author-ids][data-book-id="{book_id}"]"#)).ok()?;
+  let status_sel = Selector::parse(".read-status-label").expect("valid");
+  let pane = doc.select(&pane_sel).next()?;
+  let label = pane.select(&status_sel).next()?;
+  parse_status_text(&label.text().collect::<String>())
+}
+
+/// A search result's page count and edition format (lowercased), from its
+/// "648 pages • hardcover • 2015" line, else the format from its hidden
+/// "Format: Hardcover" edition info. Both sit outside the result's
+/// `.book-title-author-and-series` div, so they're found by `data-book-id`.
+/// 0 / empty when not shown.
+fn search_result_edition(doc: &Html, book_id: &str) -> (u32, String) {
+  let mut pages = 0;
+  let mut format = String::new();
+
+  if let Ok(line_sel) = Selector::parse(&format!(r#".toggle-edition-info-link[data-book-id="{book_id}"]"#)) {
+    if let Some(el) = doc.select(&line_sel).next() {
+      // Pages or year can be missing, so the format is the first part that is neither.
+      for part in el.text().collect::<String>().split('\u{2022}').map(|s| s.trim().to_lowercase()) {
+        if let Some(n) = part.strip_suffix("pages") {
+          pages = n.trim().parse().unwrap_or(0);
+        } else if format.is_empty() && !part.is_empty() && part.parse::<u32>().is_err() {
+          format = part;
+        }
+      }
+    }
+  }
+
+  if format.is_empty() {
+    if let Ok(info_sel) = Selector::parse(&format!(r#".edition-info[data-book-id="{book_id}"] p"#)) {
+      format = doc
+        .select(&info_sel)
+        .map(|el| el.text().collect::<String>())
+        .find(|text| text.contains("Format:"))
+        .map(|text| text.replacen("Format:", "", 1).trim().to_lowercase())
+        .unwrap_or_default();
+    }
+  }
+
+  (pages, format)
+}
+
+/// Search by ISBN — returns the first match, or None.
 pub fn find_by_isbn(isbn: &str) -> Result<Option<Book>> {
   let results = search(isbn)?;
   Ok(results.into_iter().next())
@@ -1667,9 +1746,10 @@ fn is_audio(format: &str) -> bool {
   format.to_lowercase().contains("audio")
 }
 
-/// Returns all non-audio editions of a book from its `/editions` page.
-/// Used by the hook's edition picker so the user can switch to the correct
-/// physical or digital edition for accurate page tracking.
+/// Returns a book's editions from its `/editions` page, filtered by format and language.
+/// Used by the hook's edition picker so the user can switch to the correct edition,
+/// audiobooks included (shown under "All"), for readers who switch between the
+/// Kobo and an audiobook and want progress on whichever edition they've selected.
 pub fn list_editions(book_id: &str, reading_format: i32, language: &str) -> Result<Vec<Edition>> {
   let editions = scrape_editions(book_id)?;
 
@@ -1682,9 +1762,8 @@ pub fn list_editions(book_id: &str, reading_format: i32, language: &str) -> Resu
 
   let editions: Vec<Edition> = editions
     .into_iter()
-    .filter(|e| !is_audio(&e.format))
     .filter(|e| match reading_format {
-      1 => !is_digital(&e.format), // Print
+      1 => !is_digital(&e.format) && !is_audio(&e.format), // Print
       4 => is_digital(&e.format),  // E-Book
       _ => true,                   // All
     })
@@ -1699,6 +1778,19 @@ pub fn list_editions(book_id: &str, reading_format: i32, language: &str) -> Resu
 fn scrape_editions(book_id: &str) -> Result<Vec<Edition>> {
   assert_credentials();
   let html = get(&format!("/books/{book_id}/editions"))?;
+  parse_editions(html, book_id)
+}
+
+/// The editions `/filter-editions` lists: the script the editions page runs to
+/// redraw its list, inserting the same markup as the page.
+fn scrape_filtered_editions(path: &str, book_id: &str) -> Result<Vec<Edition>> {
+  assert_credentials();
+  parse_editions(get_xhr(path, &format!("/books/{book_id}/editions"))?, book_id)
+}
+
+/// Reads the editions from an editions page or a script reply carrying its markup.
+fn parse_editions(body: String, book_id: &str) -> Result<Vec<Edition>> {
+  let html = if body.trim_start().starts_with('<') { body } else { unescape_js(&body) };
   let doc = Html::parse_document(&html);
 
   // Diagnostic: log what selectors actually hit so we can tune if the page structure differs.
@@ -1844,7 +1936,8 @@ fn find_on_shelf_in(html: &str, query_title: &str) -> Option<(String, u32)> {
   let doc = Html::parse_document(html);
 
   let pane_sel     = Selector::parse(".book-pane").expect("valid");
-  let title_sel    = Selector::parse("h3.font-bold a").expect("valid");
+  // The first book link with text: see scrape_shelf_section.
+  let title_sel    = Selector::parse(r#"a[href^="/books/"]"#).expect("valid");
   let progress_sel = Selector::parse("input.read-status-last-reached-percent").expect("valid");
 
   let mut best: Option<(String, f32, u32)> = None;
@@ -1857,8 +1950,8 @@ fn find_on_shelf_in(html: &str, query_title: &str) -> Option<(String, u32)> {
 
     let title: String = pane
       .select(&title_sel)
-      .next()
       .map(|el| el.text().collect::<String>().trim().to_owned())
+      .find(|t| !t.is_empty())
       .unwrap_or_default();
 
     if title.is_empty() {
@@ -1943,11 +2036,15 @@ pub fn searched_edition(book_id: &str, title: &str, author: &str) -> Result<Opti
   Ok(found)
 }
 
-/// If `book_id` is not a digital edition, returns the book_id of a digital edition
+/// If `book` is not a digital edition, returns the book_id of a digital edition
 /// of the same work. Falls back to the original book_id if no digital edition is found.
-/// Both lookups use /books/ pages; when those are blocked, keeps `book_id`.
-pub fn prefer_digital_edition(book_id: &str) -> Result<String> {
+/// Uses the format shown in search results when there is one; otherwise reads it
+/// from the book page. `language` ("english"), when known, limits the choice to
+/// editions in the Kobo book's language, so a translation isn't picked.
+/// Both lookups use /books/ pages; when blocked, keeps the edition.
+pub fn prefer_digital_edition(book: &Book, language: Option<&str>) -> Result<String> {
   assert_credentials();
+  let book_id = book.book_id.as_str();
   let blocked = |e: &anyhow::Error| {
     let blocked = is_book_page_blocked(e);
     if blocked {
@@ -1955,28 +2052,51 @@ pub fn prefer_digital_edition(book_id: &str) -> Result<String> {
     }
     blocked
   };
-  let html = match get(&format!("/books/{book_id}")) {
-    Ok(html) => html,
-    Err(e) if blocked(&e) => return Ok(book_id.to_owned()),
-    Err(e) => return Err(e),
-  };
-  let user_book = parse_user_book(book_id, &html)?;
 
-  let fmt = user_book.edition_format.to_lowercase();
+  let fmt = if !book.format.is_empty() {
+    book.format.to_lowercase()
+  } else {
+    let html = match get(&format!("/books/{book_id}")) {
+      Ok(html) => html,
+      Err(e) if blocked(&e) => return Ok(book_id.to_owned()),
+      Err(e) => return Err(e),
+    };
+    parse_user_book(book_id, &html)?.edition_format.to_lowercase()
+  };
+  debug_log!("prefer_digital_edition({book_id}): format {fmt:?}");
   if fmt.is_empty() || fmt.contains("digital") {
     return Ok(book_id.to_owned());
   }
 
-  let editions = match list_editions(book_id, 0, "") {
+  let first_digital = |editions: Vec<Edition>| {
+    editions.into_iter().find(|e| e.format.to_lowercase().contains("digital")).map(|e| e.book_id)
+  };
+
+  // StoryGraph's own format filter lists every digital edition, not just those
+  // on the first page of /editions.
+  let mut filtered = format!("/filter-editions?format_digital=true&book_id={book_id}");
+  if let Some(language) = language {
+    filtered.push_str(&format!("&languages%5B%5D={}", urlencoding::encode(language)));
+  }
+  filtered.push_str("&commit=Filter");
+  match scrape_filtered_editions(&filtered, book_id) {
+    // Editions listed but none digital: the work has no digital edition.
+    Ok(editions) if !editions.is_empty() => {
+      debug_log!("prefer_digital_edition({book_id}): filter-editions listed {} editions", editions.len());
+      return Ok(first_digital(editions).unwrap_or_else(|| book_id.to_owned()));
+    }
+    Ok(_) => debug_log!("prefer_digital_edition({book_id}): filter-editions listed nothing readable"),
+    Err(e) if blocked(&e) => return Ok(book_id.to_owned()),
+    Err(e) => debug_log!("prefer_digital_edition({book_id}): filter-editions failed: {e:#}"),
+  }
+
+  // The filter reply couldn't be used: fall back to the first page of /editions.
+  let editions = match list_editions(book_id, 0, language.unwrap_or("")) {
     Ok(editions) => editions,
     Err(e) if blocked(&e) => return Ok(book_id.to_owned()),
     Err(e) => return Err(e),
   };
-  Ok(editions
-    .into_iter()
-    .find(|e| e.format.to_lowercase().contains("digital"))
-    .map(|e| e.book_id)
-    .unwrap_or_else(|| book_id.to_owned()))
+  Ok(first_digital(editions).unwrap_or_else(|| book_id.to_owned()))
 }
 
 /// Switches the user's linked edition from `from_id` to `to_id`.
