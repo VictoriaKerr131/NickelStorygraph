@@ -39,6 +39,11 @@ void SyncController::currentViewIndexChanged(int index) {
     nh_log("Alarm set for %s", qPrintable(alarm.toString()));
   }
 
+  if (notRealBook) {
+    lastViewName = name;
+    return;
+  }
+
   Settings *settings = Settings::getInstance();
   if (lastViewName == "ReadingView" && settings->isEnabled(contentId)) {
     if (queue->checkThreshold(contentId, settings->getCloseThreshold())) {
@@ -50,7 +55,7 @@ void SyncController::currentViewIndexChanged(int index) {
   if (name == "ReadingView") {
     queue->updateReadProgress(contentId);
 
-    QObject::connect(cv, SIGNAL(pageChanged(int)), this, SLOT(pageChanged()), Qt::UniqueConnection);
+    QObject::connect(cv, SIGNAL(pageChanged(int)), this, SLOT(pageChanged(int)), Qt::UniqueConnection);
 
     // Once per opening, not when returning from a menu or dialog. Uses the saved
     // status, so it needs no network; a book marked read on the website is only
@@ -74,15 +79,18 @@ void SyncController::bookOpened() { checkRereadOnView = true; }
 
 void SyncController::offerReread(bool enableAutoSync) { queue->showRereadPrompt(contentId, enableAutoSync); }
 
-void SyncController::pageChanged() {
-  nh_log("SyncController::pageChanged()");
+void SyncController::pageChanged(int page) {
+  nh_log("SyncController::pageChanged(%d)", page);
+
+  if (notRealBook)
+    return;
 
   MainWindowController *mwc = MainWindowController__sharedInstance();
   QWidget *cv = MainWindowController__currentView(mwc);
   if (!cv) return;
   QString name = cv->objectName();
   if (name == "ReadingView") {
-    queue->updateReadProgress(contentId);
+    queue->updateReadProgress(contentId, page);
   }
 
   Settings *settings = Settings::getInstance();

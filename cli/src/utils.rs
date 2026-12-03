@@ -11,6 +11,7 @@ use serde_json::json;
 
 use crate::config::CONFIG;
 use crate::isbn::get_isbn;
+use crate::storygraph::{self, Book, title_match_score};
 
 #[allow(clippy::crate_in_macro_def)]
 #[macro_export]
@@ -124,6 +125,133 @@ pub fn kobo_title(content_id: Option<&str>) -> Option<(String, String)> {
       |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1).unwrap_or_default())),
     )
     .ok()
+}
+
+/// Finds a book on StoryGraph from its EPUB/database ISBNs, trying each in turn
+/// (ISBN-13 first), then falls back to a title + author search. `meta` is the
+/// book's (title, author) from the Kobo database.
+pub fn find_book(isbns: &[String], meta: Option<&(String, String)>) -> Option<Book> {
+  isbns
+    .iter()
+    .find_map(|isbn| {
+      let result = storygraph::find_by_isbn(isbn).ok().flatten()?;
+      // Reject ISBN results that don't match the Kobo title — the EPUB's ISBN metadata
+      // sometimes points to a different book (e.g. a sampler or wrong edition).
+      if let Some((title, _)) = meta {
+        if title_match_score(title, &result.title) < 0.3 {
+          return None;
+        }
+      }
+      Some(result)
+    })
+    .or_else(|| {
+      let (title, author) = meta?;
+      let results = storygraph::search(&format!("{title} {author}")).ok()?;
+      best_title_match(results, title)
+    })
+}
+
+/// The StoryGraph book ID a command should act on: the edition of the book that's
+/// on the user's shelf (see `shelved_book_id`), starting from `linked_id` when the
+/// book is linked, otherwise from `find_book()` moved to its digital edition.
+/// Emits BOOK_NOT_FOUND and exits when nothing matches.
+pub fn resolve_book_id(linked_id: Option<String>, content_id: Option<&str>) -> Result<String> {
+  let (book_id, isbns) = normalize_identifiers(linked_id, content_id);
+  let meta = kobo_title(content_id);
+
+  let book_id = if !book_id.is_empty() {
+    book_id
+  } else {
+    match find_book(&isbns, meta.as_ref()) {
+      Some(book) if is_shelved(&book) => return Ok(book.book_id),
+      Some(book) => storygraph::prefer_digital_edition(&book, kobo_language(content_id).as_deref())?,
+      None => book_not_found("Couldn't find this book on StoryGraph. Please link it manually."),
+    }
+  };
+
+  shelved_book_id(&book_id, meta.as_ref())
+}
+
+/// Whether a found book is already the user's shelved edition (search shows the
+/// user's own edition of each work), so no other edition needs looking for.
+pub fn is_shelved(book: &Book) -> bool {
+  if let Some(status) = book.status {
+    debug_log!("{} is already on the user's shelf (status {status}): using it as is", book.book_id);
+  }
+  book.status.is_some()
+}
+
+/// The edition of `book_id`'s work that the user has shelved, so changes go to
+/// whichever edition they've selected on StoryGraph (e.g. an audiobook they
+/// switched to) rather than adding the Kobo edition as a second entry. Checks the
+/// currently-reading/paused shelf first, then search results (any status).
+/// Returns `book_id` when no edition is shelved. Never changes the book's link.
+pub fn shelved_book_id(book_id: &str, meta: Option<&(String, String)>) -> Result<String> {
+  let title = meta.map(|(title, _)| title.as_str());
+  if let Some(id) = storygraph::shelved_edition(book_id, title)? {
+    return Ok(id);
+  }
+  Ok(match meta {
+    Some((title, author)) => storygraph::searched_edition(book_id, title, author)?.unwrap_or_else(|| book_id.to_owned()),
+    None => book_id.to_owned(),
+  })
+}
+
+/// Picks the best match from `results` for `title`, requiring a near-exact match (≥ 90%
+/// of meaningful query words present). This runs with no confirmation step, so it must be
+/// strict enough to reject other volumes/editions of the same series (which can otherwise
+/// share every word but a volume number) rather than silently linking the wrong book.
+/// Returns None if nothing scores well enough.
+fn best_title_match(results: Vec<Book>, title: &str) -> Option<Book> {
+  results
+    .into_iter()
+    .filter_map(|book| {
+      let score = title_match_score(title, &book.title);
+      if score >= 0.9 { Some((book, score)) } else { None }
+    })
+    .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+    .map(|(book, _)| book)
+}
+
+/// The book's language from the Kobo database, as StoryGraph names it in its
+/// editions filter ("english"). The database holds the EPUB's language code
+/// ("en", "en-US", "eng") or sometimes the name itself. None if unknown.
+pub fn kobo_language(content_id: Option<&str>) -> Option<String> {
+  use rusqlite::{Connection, OpenFlags};
+
+  let content_id = content_id?;
+  let conn = Connection::open_with_flags(&CONFIG.sqlite_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+  let raw: String = conn
+    .query_row(
+      "SELECT Language FROM content WHERE ContentID = ? LIMIT 1",
+      [content_id],
+      |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()??;
+
+  let code = raw.trim().to_lowercase();
+  let primary = code.split(['-', '_']).next().unwrap_or_default();
+  let name = match primary {
+    "en" | "eng" | "english" => "english",
+    "fr" | "fre" | "fra" | "french" => "french",
+    "de" | "ger" | "deu" | "german" => "german",
+    "es" | "spa" | "spanish" => "spanish",
+    "it" | "ita" | "italian" => "italian",
+    "pt" | "por" | "portuguese" => "portuguese",
+    "nl" | "dut" | "nld" | "dutch" => "dutch",
+    "sv" | "swe" | "swedish" => "swedish",
+    "da" | "dan" | "danish" => "danish",
+    "no" | "nb" | "nn" | "nor" | "nob" | "norwegian" => "norwegian",
+    "fi" | "fin" | "finnish" => "finnish",
+    "pl" | "pol" | "polish" => "polish",
+    "ja" | "jpn" | "japanese" => "japanese",
+    "zh" | "chi" | "zho" | "chinese" => "chinese",
+    _ => {
+      debug_log!("kobo_language({content_id}): unrecognised language {raw:?}, not filtering by it");
+      return None;
+    }
+  };
+  Some(name.to_owned())
 }
 
 /// Emits a BOOK_NOT_FOUND JSON error to stdout and exits cleanly.

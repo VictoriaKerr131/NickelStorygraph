@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::log;
 use crate::storygraph;
-use crate::utils::{VERSION, normalize_identifiers};
+use crate::utils::{VERSION, kobo_title, normalize_identifiers, shelved_book_id};
 
 /// List reading journal entries for a book from StoryGraph.
 #[derive(FromArgs, PartialEq, Debug)]
@@ -36,6 +36,10 @@ pub fn run(args: ListJournal) -> Result<()> {
     log!("BEGIN_JSON\n{}", json!({ "reading_journals": [] }));
     return Ok(());
   }
+
+  // The journal belongs to the shelved edition (e.g. an audiobook switched to).
+  let meta = kobo_title(args.content_id.as_deref());
+  let book_id = shelved_book_id(&book_id, meta.as_ref())?;
 
   let entries = storygraph::list_journal(&book_id, args.limit, args.offset)?;
   log!("BEGIN_JSON\n{}", json!({ "reading_journals": entries }));

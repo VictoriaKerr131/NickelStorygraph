@@ -90,9 +90,18 @@ void MenuController::showMainMenu() {
 
   setSelected(true);
 
-  QString contentId = SyncController::getInstance()->contentId;
+  SyncController *syncController = SyncController::getInstance();
+  QString contentId = syncController->contentId;
   Settings *settings = Settings::getInstance();
   bool hasLinkedId = !settings->getLinkedId(contentId).isEmpty();
+
+  // Articles and previews can't be synced or linked, so only settings apply.
+  if (syncController->notRealBook) {
+    NickelTouchMenu *menu = showMenu({{"Settings", MenuOption::SETTINGS}}, icon, 6);
+    QWidget::connect(menu, &QMenu::aboutToHide, icon, [this] { setSelected(false); });
+    QWidget::connect(menu, &QMenu::triggered, this, &MenuController::triggered);
+    return;
+  }
 
   QList<Item> items = {
       {"Sync now", MenuOption::SYNC_NOW},

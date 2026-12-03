@@ -1,6 +1,6 @@
 set dotenv-load
 
-export VERSION := "1.0.1"
+export VERSION := "1.0.2"
 
 [group('helpers')]
 default:
@@ -24,10 +24,14 @@ build-res:
     fi
   done
 
+# NH_VERSION reaches the settings screen as a compiler flag, which make doesn't
+# track, so settingsdialog.o is always rebuilt to keep the shown version current.
+
 # Build the nickel QT plugin
 [group('build')]
 [working-directory('hook')]
 build-hook:
+  rm -f src/settings/settingsdialog.o
   make
 
 # Build the rust CLI
@@ -74,6 +78,7 @@ format:
 [group('helpers')]
 clean:
   cd hook && make clean
+  find hook/src -name '*.d' -delete
   cd cli && cargo clean
   rm -fv KoboRoot.tgz
   for f in hook/res/*.png; do git ls-files --error-unmatch $f > /dev/null 2>&1 || rm -v $f; done

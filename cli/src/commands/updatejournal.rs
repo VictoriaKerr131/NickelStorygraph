@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::{debug_log, log};
 use crate::config::CONFIG;
 use crate::storygraph;
-use crate::utils::{VERSION, book_not_found, kobo_title, normalize_identifiers};
+use crate::utils::{VERSION, kobo_title, resolve_book_id};
 
 /// Sync Kobo highlights and notes for a book as StoryGraph journal entries.
 #[derive(FromArgs, PartialEq, Debug)]
@@ -31,17 +31,7 @@ pub fn run(args: UpdateJournal) -> Result<()> {
   cleanup_old_sync_files();
 
   let content_id = args.content_id.clone().unwrap_or_default();
-  let (book_id, isbns) = normalize_identifiers(args.linked_id, args.content_id.as_deref());
-
-  let book_id = if !book_id.is_empty() {
-    book_id
-  } else if let Some(isbn) = isbns.first() {
-    storygraph::find_by_isbn(isbn)?
-      .map(|b| b.book_id)
-      .unwrap_or_else(|| book_not_found("Couldn't find this book on StoryGraph. Please link book manually."))
-  } else {
-    book_not_found("No ISBN found. Please link book manually.")
-  };
+  let book_id = resolve_book_id(args.linked_id, args.content_id.as_deref())?;
 
   let since = last_sync_timestamp(&content_id);
   debug_log!("update-journal: syncing annotations for {book_id} since {since}");

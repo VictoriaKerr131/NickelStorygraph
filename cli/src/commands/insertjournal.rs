@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::log;
 use crate::storygraph;
-use crate::utils::{VERSION, book_not_found, normalize_identifiers};
+use crate::utils::{VERSION, resolve_book_id};
 
 /// Create a journal entry (note or highlight) on StoryGraph.
 #[derive(FromArgs, PartialEq, Debug)]
@@ -34,16 +34,7 @@ pub struct InsertJournal {
 pub fn run(args: InsertJournal) -> Result<()> {
   log!("{} {:?}", &*VERSION, args);
 
-  let (book_id, isbns) = normalize_identifiers(args.linked_id, args.content_id.as_deref());
-  let book_id = if !book_id.is_empty() {
-    book_id
-  } else if let Some(isbn) = isbns.first() {
-    storygraph::find_by_isbn(isbn)?
-      .map(|b| b.book_id)
-      .unwrap_or_else(|| book_not_found("Couldn't find this book on StoryGraph. Please link book manually."))
-  } else {
-    book_not_found("No ISBN found. Please link book manually.")
-  };
+  let book_id = resolve_book_id(args.linked_id, args.content_id.as_deref())?;
 
   storygraph::insert_journal(&book_id, &args.text, args.percentage, "percentage")?;
   log!("BEGIN_JSON\n{}", json!({ "success": true }));

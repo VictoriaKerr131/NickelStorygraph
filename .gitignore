@@ -2,14 +2,16 @@
 CLAUDE.md
 PLAN.md
 plan.md
+BACKLOG.md
 KoboRoot.tgz
 
 # Rust build output
 cli/target/
 cli/Cargo.lock
 
-# C++ build objects
+# C++ build objects and their header dependency files
 *.o
+*.d
 *.moc
 *.moc.o
 
@@ -22,3 +24,12 @@ hook/res/*.png
 
 # Compiled shared library
 hook/libstorygraph.so
+
+# Local secrets (`just logs` reads KOBO_PASSWORD from .env)
+.env
+
+# Editor workspaces
+*.code-workspace
+
+# Saved StoryGraph pages used for debugging (contain session data)
+*.html

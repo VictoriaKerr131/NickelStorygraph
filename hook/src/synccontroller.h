@@ -17,6 +17,8 @@ public:
   QString title;
   QString author;
   QString contentId;
+  // The open volume isn't a book (an Instapaper article or a store preview).
+  bool notRealBook = false;
   QNetworkAccessManager *network = new QNetworkAccessManager();
 
   int getReadProgress();
@@ -32,7 +34,8 @@ public:
 
 public Q_SLOTS:
   void currentViewIndexChanged(int index);
-  void pageChanged();
+  // `page`: the reading view's pageChanged argument (Kobo's page position).
+  void pageChanged(int page);
   void alarm();
 
 Q_SIGNALS:
