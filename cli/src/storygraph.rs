@@ -24,12 +24,12 @@ use std::sync::Arc;
 
 use crate::config::CONFIG;
 use crate::debug_log;
-use crate::utils::{UserError, strip_emoji};
+use crate::utils::{UserError, VERSION, strip_emoji};
 
 pub const BASE_URL: &str = "https://app.thestorygraph.com";
 
-const USER_AGENT: &str =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+
+static USER_AGENT: LazyLock<String> = LazyLock::new(|| format!("NickelStorygraph/{}", &*VERSION));
 
 // ── Output types (serialized to JSON for the hook) ───────────────────────────
 
@@ -131,7 +131,7 @@ static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
 
   Client::builder()
     .cookie_provider(jar)
-    .user_agent(USER_AGENT)
+    .user_agent(USER_AGENT.as_str())
     .tls_certs_only(
       webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()

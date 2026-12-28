@@ -1,6 +1,6 @@
 set dotenv-load
 
-export VERSION := "1.0.2"
+export VERSION := "1.0.3"
 
 [group('helpers')]
 default:
